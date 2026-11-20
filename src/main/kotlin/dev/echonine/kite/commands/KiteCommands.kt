@@ -1,6 +1,7 @@
 package dev.echonine.kite.commands
 
 import dev.echonine.kite.Kite
+import dev.echonine.kite.scripting.ScriptManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -106,15 +107,17 @@ class KiteCommands(plugin: Kite) : Command("kite") {
     }
 
     private suspend fun reloadScript(sender: CommandSender, scriptName: String) {
-        // Sending an error message if a script with the specified name does not exist.
-        if (scriptManager.gatherAvailableScriptFiles().find { it.name == scriptName } == null)
-            sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> does not exist.")
-        // Reloading and sending a message according to the result.
-        else {
-            scriptManager.unload(scriptName)
-            if (scriptManager.load(scriptName))
+        val wasLoaded = scriptManager.isScriptLoaded(scriptName)
+        when (scriptManager.reload(scriptName)) {
+            ScriptManager.ReloadResult.RELOADED ->
                 sender.sendRichMessage("<dark_gray>› <gray>Script <yellow>$scriptName<gray> has been successfully reloaded.")
-            else sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> could not be reloaded. Check console for errors.")
+            ScriptManager.ReloadResult.NOT_FOUND ->
+                sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> does not exist.")
+            ScriptManager.ReloadResult.COMPILE_FAILED ->
+                if (wasLoaded) sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> has compile errors, so the old version is still running. Check console for errors.")
+                else sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> has compile errors. Check console for errors.")
+            ScriptManager.ReloadResult.FAILED ->
+                sender.sendRichMessage("<dark_gray>› <red>Script <yellow>$scriptName<red> could not be reloaded. Check console for errors.")
         }
     }
 
@@ -127,24 +130,21 @@ class KiteCommands(plugin: Kite) : Command("kite") {
 
         sender.sendRichMessage("<dark_gray>› <gray>Reloading <yellow>${loadedScripts.size}<gray> script(s)...")
         var successCount = 0
+        var keptOldCount = 0
         var failCount = 0
 
         for (scriptName in loadedScripts) {
-            if (scriptManager.unload(scriptName)) {
-                if (scriptManager.load(scriptName)) {
-                    successCount++
-                } else {
-                    failCount++
-                }
-            } else {
-                failCount++
+            when (scriptManager.reload(scriptName)) {
+                ScriptManager.ReloadResult.RELOADED -> successCount++
+                ScriptManager.ReloadResult.COMPILE_FAILED -> keptOldCount++
+                else -> failCount++
             }
         }
 
-        if (failCount == 0) {
+        if (failCount == 0 && keptOldCount == 0) {
             sender.sendRichMessage("<dark_gray>› <gray>Successfully reloaded <green>$successCount<gray> script(s).")
         } else {
-            sender.sendRichMessage("<dark_gray>› <gray>Reloaded <green>$successCount<gray> script(s), <red>$failCount<gray> failed. Check console for errors.")
+            sender.sendRichMessage("<dark_gray>› <gray>Reloaded <green>$successCount<gray> script(s), <yellow>$keptOldCount<gray> kept their old version (compile errors), <red>$failCount<gray> failed. Check console for errors.")
         }
     }
 

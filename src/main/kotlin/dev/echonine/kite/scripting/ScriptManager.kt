@@ -6,20 +6,21 @@ import dev.echonine.kite.scripting.configuration.KiteEvaluationConfiguration
 import dev.echonine.kite.scripting.configuration.KiteScriptingHostConfiguration
 import dev.echonine.kite.util.extensions.errorRich
 import dev.echonine.kite.util.extensions.infoRich
-import dev.echonine.kite.util.extensions.nameWithoutExtensions
 import dev.echonine.kite.util.extensions.warnRich
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import net.kyori.adventure.text.logger.slf4j.ComponentLogger
 import org.jetbrains.annotations.Unmodifiable
 import java.net.URLClassLoader
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlin.script.experimental.api.CompiledScript
+import kotlin.script.experimental.api.ResultValue
 import kotlin.script.experimental.api.ResultWithDiagnostics
+import kotlin.script.experimental.api.ScriptEvaluationConfiguration
 import kotlin.script.experimental.api.ScriptCompilationConfiguration
 import kotlin.script.experimental.api.ScriptDiagnostic.Severity
 import kotlin.script.experimental.api.asSuccess
@@ -38,7 +39,8 @@ import kotlin.time.measureTimedValue
 
 internal class ScriptManager(val plugin: Kite) {
     private val logger = ComponentLogger.logger("Kite")
-    private val loadedScripts = mutableMapOf<String, ScriptContext>()
+    // Accessed from the global region thread, command coroutines and tab completion at the same time.
+    private val loadedScripts = ConcurrentHashMap<String, ScriptContext>()
     private val scriptingHost = BasicJvmScriptingHost(KiteScriptingHostConfiguration)
 
     /**
@@ -54,26 +56,36 @@ internal class ScriptManager(val plugin: Kite) {
     /**
      * Collects all available script files to a list and returns it.
      */
-    fun gatherAvailableScriptFiles(): List<ScriptHolder> {
+    fun gatherAvailableScriptFiles(warnDuplicates: Boolean = false): List<ScriptHolder> {
         // Creating scripts directory in case it does not exist.
         Kite.Structure.SCRIPTS_DIR.mkdirs()
-        // Iterating over all files inside scripts directory.
-        return Kite.Structure.SCRIPTS_DIR.listFiles()
-            ?.mapNotNull { ScriptHolder.fromName(it.nameWithoutExtensions, Kite.Structure.SCRIPTS_DIR) }
-            ?.distinctBy { it.name }
-            ?.sortedBy { it.name }
-            ?.toList() ?: emptyList()
+        // Collecting scripts from the scripts directory and all of its sub-folders.
+        return ScriptHolder.gatherAll(Kite.Structure.SCRIPTS_DIR) { kept, skipped ->
+            if (warnDuplicates)
+                logger.warnRich("Two scripts are named <yellow>${kept.name}</yellow>: using <yellow>${relative(kept.entryPoint)}</yellow>, ignoring <yellow>${relative(skipped.entryPoint)}</yellow>. Rename one of them.")
+        }
     }
+
+    private fun relative(file: java.io.File): String =
+        runCatching { file.relativeTo(Kite.Structure.SCRIPTS_DIR).path }.getOrDefault(file.path)
 
     /**
      * Compiles and loads all available scripts.
      */
     fun loadAll() {
-        val scriptHolders = gatherAvailableScriptFiles()
+        val scriptHolders = gatherAvailableScriptFiles(warnDuplicates = true)
         logger.infoRich("Compiling <yellow>${scriptHolders.size} <reset>script(s)...")
         val (compiledScripts, elapsedCompilationTime) = measureTimedValue {
             runBlocking {
-                scriptHolders.mapNotNull { compileScriptAsync(it) }
+                // One script failing in an unexpected way must not stop every script after it from loading.
+                scriptHolders.mapNotNull { holder ->
+                    try {
+                        compileScriptAsync(holder)
+                    } catch (e: Exception) {
+                        logCompileException(holder.name, e)
+                        null
+                    }
+                }
             }
         }
         logger.infoRich("Successfully compiled <yellow>${compiledScripts.size} <reset>out of total <yellow>${scriptHolders.size}<reset> scripts. Loading them now...")
@@ -91,11 +103,26 @@ internal class ScriptManager(val plugin: Kite) {
         logger.infoRich("(Compilation: <yellow>${elapsedCompilationTime.inWholeMilliseconds}ms</yellow>, Execution: <yellow>${elapsedExecutionTime.inWholeMilliseconds}ms</yellow>)")
     }
 
+    /** A compiled, not yet evaluated script. */
+    private class PreparedScript(
+        val holder: ScriptHolder,
+        val context: ScriptContext,
+        val compiled: CompiledScript,
+        val evaluationConfiguration: ScriptEvaluationConfiguration
+    )
+
     /**
-     * Compiles script backed by the specified [ScriptHolder] instance and returns the result.
-     * In case compilation fails, a `null` is returned instead.
+     * Compiles and evaluates script backed by the specified [ScriptHolder] instance and returns the result.
+     * In case compilation or evaluation fails, a `null` is returned instead.
      */
-    private suspend fun compileScriptAsync(holder: ScriptHolder): ScriptContext? = withContext(Dispatchers.IO) {
+    private suspend fun compileScriptAsync(holder: ScriptHolder): ScriptContext? =
+        compileOnlyAsync(holder)?.let { evaluateAsync(it) }
+
+    /**
+     * Compiles (but does not run) script backed by the specified [ScriptHolder] instance.
+     * In case compilation fails, diagnostics are logged and a `null` is returned instead.
+     */
+    private suspend fun compileOnlyAsync(holder: ScriptHolder): PreparedScript? = withContext(Dispatchers.IO) {
         // Creating a new instance of ScriptContext. Name of the script either file name with no extensions or script's folder name.
         val script = ScriptContext(holder.name, holder.entryPoint)
         val wasCacheInvalidated = AtomicBoolean(false)
@@ -141,9 +168,9 @@ internal class ScriptManager(val plugin: Kite) {
                 "server" to plugin.server
             ))
         }
-        // Compiling/loading the script. Measure operation time to verify cache performance.
+        // Compiling the script. Measure operation time to verify cache performance.
         val (compiledScript, elapsedTime) = measureTimedValue {
-            scriptingHost.eval(FileScriptSource(holder.entryPoint), compilationConfiguration, evaluationConfiguration)
+            scriptingHost.compiler(FileScriptSource(holder.entryPoint), compilationConfiguration)
         }
         // Logging message after *failed* compilation, but before diagnostics.
         if (compiledScript is ResultWithDiagnostics.Failure) {
@@ -169,8 +196,29 @@ internal class ScriptManager(val plugin: Kite) {
                 logger.infoRich("Compiled <yellow>${holder.name}</yellow> in <yellow>${elapsedTime.inWholeMilliseconds}ms</yellow>.")
             }
         }
-        // Returning ScriptContext instance if compilation was successful, or null otherwise.
-        return@withContext if (compiledScript !is ResultWithDiagnostics.Failure) script else null
+        // Returning the compiled script if compilation was successful, or null otherwise.
+        val compiled = (compiledScript as? ResultWithDiagnostics.Success)?.value ?: return@withContext null
+        return@withContext PreparedScript(holder, script, compiled, evaluationConfiguration)
+    }
+
+    /**
+     * Runs the top-level code of a compiled script. If that code throws, the error is logged, anything
+     * the script already registered (e.g. event listeners) is cleaned up and `null` is returned.
+     * (Previously such errors were silently swallowed and the script counted as loaded, half set up.)
+     */
+    private suspend fun evaluateAsync(prepared: PreparedScript): ScriptContext? = withContext(Dispatchers.IO) {
+        val result = scriptingHost.evaluator(prepared.compiled, prepared.evaluationConfiguration)
+        result.reports.filter { it.severity == Severity.ERROR || it.severity == Severity.FATAL }.forEach {
+            logger.errorRich("<yellow>(${prepared.holder.name})</yellow> ${it.message}", it.exception)
+        }
+        val returnValue = (result as? ResultWithDiagnostics.Success)?.value?.returnValue
+        if (result is ResultWithDiagnostics.Failure || returnValue is ResultValue.Error) {
+            if (returnValue is ResultValue.Error)
+                logger.errorRich("Script <yellow>${prepared.holder.name}</yellow> thrown error(s) while starting:", returnValue.error)
+            runCatching { prepared.context.cleanup() }
+            return@withContext null
+        }
+        return@withContext prepared.context
     }
 
     /**
@@ -188,35 +236,60 @@ internal class ScriptManager(val plugin: Kite) {
     }
 
     // Compiles and loads specified script holder.
-    private suspend fun load(holder: ScriptHolder): Boolean = suspendCancellableCoroutine { coroutine ->
-        CoroutineScope(Dispatchers.Default).launch {
+    private suspend fun load(holder: ScriptHolder): Boolean {
+        val script = try {
+            compileScriptAsync(holder)
+        } catch (e: Exception) {
+            logCompileException(holder.name, e)
+            null
+        } ?: return false
+        return activate(script)
+    }
+
+    /** Result of [reload]. */
+    enum class ReloadResult { RELOADED, NOT_FOUND, COMPILE_FAILED, FAILED }
+
+    /**
+     * Reloads a script safely: the new version is compiled FIRST, and only if it compiles is the old
+     * version unloaded and the new one started. A script with a typo therefore keeps running its old
+     * version instead of going offline. Also loads the script if it was not loaded before.
+     */
+    suspend fun reload(name: String): ReloadResult {
+        val holder = ScriptHolder.fromName(name, Kite.Structure.SCRIPTS_DIR) ?: return ReloadResult.NOT_FOUND
+        val prepared = try {
+            compileOnlyAsync(holder)
+        } catch (e: Exception) {
+            logCompileException(holder.name, e)
+            null
+        } ?: return ReloadResult.COMPILE_FAILED
+        loadedScripts[holder.name]?.let { unload(it) }
+        val script = evaluateAsync(prepared) ?: return ReloadResult.FAILED
+        return if (activate(script)) ReloadResult.RELOADED else ReloadResult.FAILED
+    }
+
+    // Registers a compiled and evaluated script's commands and runs its onLoad callbacks on the global region.
+    private suspend fun activate(script: ScriptContext): Boolean = suspendCancellableCoroutine { coroutine ->
+        plugin.server.globalRegionScheduler.execute(plugin) {
             try {
-                compileScriptAsync(holder)?.let { script ->
-                    plugin.server.globalRegionScheduler.execute(plugin, {
-                        try {
-                            script.runOnLoad()
-                            loadedScripts[script.name] = script
-                            logger.infoRich("Script <yellow>${holder.name}</yellow> has been successfully loaded.")
-                            coroutine.resume(true)
-                        } catch (thr: Throwable) {
-                            script.cleanup()
-                            logger.errorRich("Script <yellow>${holder.name}</yellow> thrown error(s) during evaluation:", thr)
-                        } finally {
-                            if (!coroutine.isCompleted)
-                                coroutine.resume(false)
-                        }
-                    })
-                } ?: coroutine.resume(false)
-            } catch (e: Exception) {
-                // Logging error(s) to the console and returning null.
-                logger.errorRich("Script <yellow>${holder.name}</yellow> reported errors during compilation.")
-                logger.errorRich("  (1) ${e.javaClass.name}: ${e.message}")
-                if (e.cause != null)
-                    logger.errorRich("  (2) ${e.cause!!.javaClass.name}: ${e.cause!!.message}")
-                // Resuming the coroutine.
-                coroutine.resume(false)
+                script.runOnLoad()
+                loadedScripts[script.name] = script
+                logger.infoRich("Script <yellow>${script.name}</yellow> has been successfully loaded.")
+                coroutine.resume(true)
+            } catch (thr: Throwable) {
+                script.cleanup()
+                logger.errorRich("Script <yellow>${script.name}</yellow> thrown error(s) during evaluation:", thr)
+            } finally {
+                if (!coroutine.isCompleted)
+                    coroutine.resume(false)
             }
         }
+    }
+
+    private fun logCompileException(name: String, e: Exception) {
+        logger.errorRich("Script <yellow>$name</yellow> reported errors during compilation.")
+        logger.errorRich("  (1) ${e.javaClass.name}: ${e.message}")
+        if (e.cause != null)
+            logger.errorRich("  (2) ${e.cause!!.javaClass.name}: ${e.cause!!.message}")
     }
 
     /**

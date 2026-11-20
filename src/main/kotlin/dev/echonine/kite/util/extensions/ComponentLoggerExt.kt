@@ -8,7 +8,7 @@ fun ComponentLogger.infoRich(message: String) {
 }
 
 fun ComponentLogger.warnRich(message: String) {
-    this.warn(MiniMessage.miniMessage().deserialize("<yellow>$message)"))
+    this.warn(MiniMessage.miniMessage().deserialize("<yellow>$message"))
 }
 
 fun ComponentLogger.errorRich(message: String, throwable: Throwable? = null) {

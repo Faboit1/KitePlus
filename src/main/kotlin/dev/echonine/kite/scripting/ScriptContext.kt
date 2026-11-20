@@ -59,16 +59,19 @@ class ScriptContext(
         }
         eventListeners.clear()
 
-        // Unregister commands
+        // Unregister commands. Remove every command-map entry that points at one of THIS script's commands:
+        // the plain label, the "kite-script:" namespaced label and all aliases. Previously only the plain
+        // labels were removed, so "/kite-script:<name>" kept running the unloaded script's old code, and an
+        // entry was removed by name even when it belonged to another plugin (e.g. a vanilla command).
         val commandMap = Kite.INSTANCE?.server?.commandMap
-        commands.forEach { command ->
-            command.unregister(commandMap!!)
-            commandMap.knownCommands.remove(command.name)
-            command.aliases.forEach { alias ->
-                commandMap.knownCommands.remove(alias)
+        if (commandMap != null && commands.isNotEmpty()) {
+            val known = commandMap.knownCommands
+            commands.forEach { command ->
+                command.unregister(commandMap)
+                known.entries.filter { it.value === command }.map { it.key }.forEach { known.remove(it) }
             }
+            Kite.INSTANCE?.server?.syncCommands()
         }
-        Kite.INSTANCE?.server?.syncCommands()
         commands.clear()
 
         // Cancel scheduled bukkit tasks
@@ -82,6 +85,7 @@ class ScriptContext(
         foliaTasks.forEach { task ->
             task.cancel()
         }
+        foliaTasks.clear()
 
         onLoadCBs.clear()
         onUnloadCBs.clear()
