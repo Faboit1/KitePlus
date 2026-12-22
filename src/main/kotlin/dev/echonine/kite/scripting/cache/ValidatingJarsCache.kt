@@ -5,7 +5,7 @@ import java.io.File
 import java.util.zip.ZipFile
 import kotlin.script.experimental.api.CompiledScript
 import kotlin.script.experimental.api.ScriptCompilationConfiguration
-import kotlin.script.experimental.host.SourceCode
+import kotlin.script.experimental.api.SourceCode
 import kotlin.script.experimental.jvm.CompiledJvmScriptsCache
 import kotlin.script.experimental.jvmhost.CompiledScriptJarsCache
 
