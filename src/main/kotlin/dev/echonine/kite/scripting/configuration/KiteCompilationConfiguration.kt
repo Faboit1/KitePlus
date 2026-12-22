@@ -9,6 +9,7 @@ import dev.echonine.kite.api.annotations.Repository
 import dev.echonine.kite.scripting.configuration.compat.DynamicServerJarCompat
 import dev.echonine.kite.scripting.Script
 import dev.echonine.kite.scripting.ScriptContext
+import dev.echonine.kite.scripting.cache.ValidatingJarsCache
 import dev.echonine.kite.scripting.libraries.KiteLibraryManager
 import kotlinx.coroutines.runBlocking
 import org.bukkit.Server
@@ -22,7 +23,6 @@ import kotlin.script.experimental.host.FileScriptSource
 import kotlin.script.experimental.host.ScriptingHostConfiguration
 import kotlin.script.experimental.jvm.*
 import kotlin.script.experimental.jvm.util.classpathFromClassloader
-import kotlin.script.experimental.jvmhost.CompiledScriptJarsCache
 
 val updatedClasspath by lazy {
     val classpath = mutableListOf<File>()
@@ -153,7 +153,7 @@ object KiteCompilationConfiguration : ScriptCompilationConfiguration({
 
     hostConfiguration(ScriptingHostConfiguration {
         jvm {
-            compilationCache(CompiledScriptJarsCache { script, compilationConfiguration ->
+            compilationCache(ValidatingJarsCache { script, compilationConfiguration ->
                 // Creating cache directory in case it does not exist.
                 Kite.Structure.CACHE_DIR.mkdirs()
                 // Getting name of the script.
@@ -179,7 +179,7 @@ object KiteCompilationConfiguration : ScriptCompilationConfiguration({
                         it.delete()
                 }
                 // Returning the file that should hold the script cache.
-                return@CompiledScriptJarsCache file
+                return@ValidatingJarsCache file
             })
         }
     })
