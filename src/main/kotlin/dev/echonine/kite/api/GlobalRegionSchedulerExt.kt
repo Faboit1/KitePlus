@@ -36,9 +36,12 @@ fun GlobalRegionScheduler.runDelayed(
     kiteTask = KiteScheduledTask(context, this.runDelayed(
         Kite.INSTANCE!!,
         {
-            task(kiteTask)
-            // Remove the task from the context's list after execution.
-            context.foliaTasks.remove(kiteTask)
+            try {
+                task(kiteTask)
+            } finally {
+                // Remove the task from the context's list after execution (also when it threw).
+                context.foliaTasks.remove(kiteTask)
+            }
         },
         delayTicks,
     ))

@@ -35,17 +35,27 @@ fun EntityScheduler.runDelayed(
     retired: () -> Unit = {}
 ): KiteScheduledTask? {
     lateinit var kiteTask: KiteScheduledTask
+    // Read by the retired callback. When the entity is removed (e.g. the player quits) the task never runs,
+    // so it has to be dropped from the context's list there, or it (and what it captured) stays forever.
+    var tracked: KiteScheduledTask? = null
     // Wrapping ScheduledTask as KiteScheduledTask in order to expose the overridden cancel() method.
     kiteTask = KiteScheduledTask(context, this.runDelayed(
         Kite.INSTANCE!!,
         {
-            task(kiteTask)
-            // Remove the task from the context's list after execution.
-            context.foliaTasks.remove(kiteTask)
+            try {
+                task(kiteTask)
+            } finally {
+                // Remove the task from the context's list after execution.
+                context.foliaTasks.remove(kiteTask)
+            }
         },
-        retired,
+        {
+            tracked?.let { context.foliaTasks.remove(it) }
+            retired()
+        },
         delayTicks,
     ) ?: return null)
+    tracked = kiteTask
     context.foliaTasks.add(kiteTask)
     return kiteTask
 }
@@ -66,14 +76,20 @@ fun EntityScheduler.runAtFixedRate(
     retired: () -> Unit = {}
 ): KiteScheduledTask? {
     lateinit var kiteTask: KiteScheduledTask
+    // See runDelayed: a retired entity's repeating task must be dropped from the context's list too.
+    var tracked: KiteScheduledTask? = null
     // Wrapping ScheduledTask as KiteScheduledTask in order to expose the overridden cancel() method.
     kiteTask = KiteScheduledTask(context, this.runAtFixedRate(
         Kite.INSTANCE!!,
         { task(kiteTask) },
-        retired,
+        {
+            tracked?.let { context.foliaTasks.remove(it) }
+            retired()
+        },
         initialDelayTicks,
         periodTicks
     ) ?: return null)
+    tracked = kiteTask
     context.foliaTasks.add(kiteTask)
     return kiteTask
 }
